@@ -1,0 +1,11 @@
+{
+  "name": "smartlib-local",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node --experimental-sqlite server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
