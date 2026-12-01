@@ -5,7 +5,7 @@ SmartLib is a library web app with a Node.js server and SQLite-compatible storag
 ## Run locally
 
 1. Install Node.js 22.5 or later.
-2. From this folder, run `npm start`.
+2. From this folder, run `npm run dev`.
 3. Open <http://localhost:5500>.
 
 The server creates `smartlib.sqlite` on first run. On the first startup, it prints a generated admin password in the terminal. Save it; the admin email defaults to `admin@smartlib.local`. To use Turso locally, set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` before starting the server.
@@ -15,7 +15,7 @@ To set admin credentials yourself before the first run in PowerShell:
 ```powershell
 $env:SMARTLIB_ADMIN_EMAIL = "admin@smartlib.local"
 $env:SMARTLIB_ADMIN_PASSWORD = "choose-a-password-of-8-or-more-characters"
-npm start
+npm run dev
 ```
 
 If the database already exists, setting `SMARTLIB_ADMIN_PASSWORD` updates the saved admin password at startup.
