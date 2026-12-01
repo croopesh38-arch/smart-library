@@ -2,11 +2,19 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
+const { pathToFileURL } = require('node:url');
+const { createClient } = require('@libsql/client');
 
 const root = __dirname;
 const port = Number(process.env.PORT || 5500);
-const database = new DatabaseSync(path.join(root, 'smartlib.sqlite'));
+if (process.env.VERCEL && (!process.env.TURSO_DATABASE_URL || !process.env.TURSO_AUTH_TOKEN || !process.env.SMARTLIB_ADMIN_PASSWORD)) {
+  throw new Error('TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, and SMARTLIB_ADMIN_PASSWORD must be configured on Vercel.');
+}
+const databaseOptions = {
+  url: process.env.TURSO_DATABASE_URL || pathToFileURL(path.join(root, 'smartlib.sqlite')).href
+};
+if (process.env.TURSO_AUTH_TOKEN) databaseOptions.authToken = process.env.TURSO_AUTH_TOKEN;
+const client = createClient(databaseOptions);
 const categoryPalette = ['#6759d6', '#d36a85', '#e18a43', '#428c83', '#5577c8', '#a45bb5', '#568b54'];
 const contentTypes = {
   '.css': 'text/css; charset=utf-8',
@@ -14,9 +22,44 @@ const contentTypes = {
   '.js': 'text/javascript; charset=utf-8'
 };
 
-database.exec(`
-  PRAGMA foreign_keys = ON;
-  PRAGMA journal_mode = WAL;
+function createDatabase(executor) {
+  return {
+    prepare(sql) {
+      return {
+        async all(...args) {
+          const result = await executor.execute({ sql, args });
+          return result.rows;
+        },
+        async get(...args) {
+          const result = await executor.execute({ sql, args });
+          return result.rows[0];
+        },
+        async run(...args) {
+          const result = await executor.execute({ sql, args });
+          return { changes: Number(result.rowsAffected), lastInsertRowid: result.lastInsertRowid };
+        }
+      };
+    },
+    exec(sql) {
+      return executor.executeMultiple(sql);
+    },
+    async transaction(callback) {
+      const transaction = await client.transaction('write');
+      try {
+        const result = await callback(createDatabase(transaction));
+        await transaction.commit();
+        return result;
+      } catch (error) {
+        await transaction.rollback();
+        throw error;
+      }
+    }
+  };
+}
+
+const database = createDatabase(client);
+
+const schema = `
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -112,16 +155,12 @@ database.exec(`
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS explainer_videos_user_created ON explainer_videos(user_id, created_at DESC);
-`);
+`;
 
-function ensureColumn(table, column, definition) {
-  const columns = database.prepare(`PRAGMA table_info(${table})`).all();
-  if (!columns.some(item => item.name === column)) database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+async function ensureColumn(table, column, definition) {
+  const columns = await database.prepare(`PRAGMA table_info(${table})`).all();
+  if (!columns.some(item => item.name === column)) await database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
-
-ensureColumn('users', 'active', 'INTEGER NOT NULL DEFAULT 1');
-ensureColumn('reservations', 'returned_at', 'TEXT');
-ensureColumn('reservations', 'fine_amount', 'REAL NOT NULL DEFAULT 0');
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   return {
@@ -136,20 +175,26 @@ function verifyPassword(password, salt, expectedHash) {
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
-function createSession(userId, response) {
+function isDuplicateEmail(error) {
+  const message = String(error?.message || '').toLowerCase();
+  return message.includes('users.email')
+    && (error.errcode === 2067 || error.code === 'SQLITE_CONSTRAINT_UNIQUE' || message.includes('unique constraint'));
+}
+
+async function createSession(userId, response) {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  database.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
+  await database.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
     .run(crypto.createHash('sha256').update(token).digest('hex'), userId, expiresAt);
   response.setHeader('Set-Cookie', `smartlib_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`);
 }
 
-function currentUser(request) {
+async function currentUser(request) {
   const cookie = request.headers.cookie || '';
   const token = cookie.match(/(?:^|;\s*)smartlib_session=([a-f0-9]+)/)?.[1];
   if (!token) return null;
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  const session = database.prepare(`
+  const session = await database.prepare(`
     SELECT users.id, users.name, users.email, users.phone, users.course,
            users.interests_json, users.role, users.created_at
     FROM sessions JOIN users ON users.id = sessions.user_id
@@ -214,10 +259,10 @@ function cleanUser(row) {
   };
 }
 
-function insertBook(book) {
+async function insertBook(book, db = database) {
   if (!book || typeof book.id !== 'string' || typeof book.title !== 'string' || typeof book.author !== 'string') return;
   const data = JSON.stringify(book);
-  database.prepare(`
+  await db.prepare(`
     INSERT INTO books (id, title, author, isbn, available, deleted, data_json)
     VALUES (?, ?, ?, ?, ?, 0, ?)
     ON CONFLICT(id) DO UPDATE SET title=excluded.title, author=excluded.author,
@@ -225,10 +270,10 @@ function insertBook(book) {
   `).run(book.id, book.title, book.author, String(book.isbn || ''), book.available === false ? 0 : 1, data);
 }
 
-function loadState(user) {
-  const books = database.prepare('SELECT data_json, available FROM books WHERE deleted = 0 ORDER BY title').all()
+async function loadState(user) {
+  const books = (await database.prepare('SELECT data_json, available FROM books WHERE deleted = 0 ORDER BY title').all())
     .map(row => ({ ...JSON.parse(row.data_json), available: Boolean(row.available) }));
-  const catalog = database.prepare('SELECT kind, data_json FROM catalog_data').all();
+  const catalog = await database.prepare('SELECT kind, data_json FROM catalog_data').all();
   const result = {
     catalogVersion: 4,
     books,
@@ -254,108 +299,109 @@ function loadState(user) {
   if (!user) return result;
 
   if (user.role === 'admin') {
-    result.students = database.prepare("SELECT * FROM users WHERE role = 'student' AND active = 1 ORDER BY created_at DESC").all().map(cleanUser);
-    result.reservations = database.prepare(`
+    result.students = (await database.prepare("SELECT * FROM users WHERE role = 'student' AND active = 1 ORDER BY created_at DESC").all()).map(cleanUser);
+    result.reservations = (await database.prepare(`
       SELECT reservations.*, users.id AS student_id FROM reservations
       JOIN users ON users.id = reservations.user_id ORDER BY reservations.created_at DESC
-    `).all().map(row => ({
+    `).all()).map(row => ({
       id: row.id, bookId: row.book_id, studentId: row.student_id,
       createdAt: row.created_at, deadline: row.deadline,
       returnDate: row.return_date, returnedAt: row.returned_at, fineAmount: row.fine_amount, status: row.status
     }));
-    result.notifications = database.prepare('SELECT id, user_id, message, created_at FROM notifications ORDER BY created_at DESC LIMIT 50')
-      .all().map(row => ({ id: row.id, studentId: row.user_id, message: row.message, createdAt: row.created_at }));
+    result.notifications = (await database.prepare('SELECT id, user_id, message, created_at FROM notifications ORDER BY created_at DESC LIMIT 50')
+      .all()).map(row => ({ id: row.id, studentId: row.user_id, message: row.message, createdAt: row.created_at }));
     return result;
   }
 
-  const searchHistory = database.prepare('SELECT query FROM search_history WHERE user_id = ? ORDER BY searched_at DESC LIMIT 12')
-    .all(user.id).map(row => row.query);
+  const searchHistory = (await database.prepare('SELECT query FROM search_history WHERE user_id = ? ORDER BY searched_at DESC LIMIT 12')
+    .all(user.id)).map(row => row.query);
   result.students = [{ ...user, searchHistory }];
-  result.reservations = database.prepare('SELECT * FROM reservations WHERE user_id = ? ORDER BY created_at DESC')
-    .all(user.id).map(row => ({
+  result.reservations = (await database.prepare('SELECT * FROM reservations WHERE user_id = ? ORDER BY created_at DESC')
+    .all(user.id)).map(row => ({
       id: row.id, bookId: row.book_id, studentId: user.id,
       createdAt: row.created_at, deadline: row.deadline,
       returnDate: row.return_date, returnedAt: row.returned_at, fineAmount: row.fine_amount, status: row.status
     }));
-  result.notifications = database.prepare('SELECT id, user_id, message, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
-    .all(user.id).map(row => ({ id: row.id, studentId: row.user_id, message: row.message, createdAt: row.created_at }));
-  result.recentSearches = database.prepare(`
+  result.notifications = (await database.prepare('SELECT id, user_id, message, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
+    .all(user.id)).map(row => ({ id: row.id, studentId: row.user_id, message: row.message, createdAt: row.created_at }));
+  result.recentSearches = (await database.prepare(`
     SELECT query FROM search_history WHERE user_id = ? GROUP BY query ORDER BY MAX(searched_at) DESC LIMIT 5
-  `).all(user.id).map(row => row.query);
-  result.recentBookIds = database.prepare(`
+  `).all(user.id)).map(row => row.query);
+  result.recentBookIds = (await database.prepare(`
     SELECT book_id FROM recent_views WHERE user_id = ? GROUP BY book_id ORDER BY MAX(viewed_at) DESC LIMIT 6
-  `).all(user.id).map(row => row.book_id);
-  result.favorites = database.prepare('SELECT book_id FROM favorites WHERE user_id = ? ORDER BY created_at DESC')
-    .all(user.id).map(row => row.book_id);
-  result.fines = database.prepare('SELECT reservation_id, fine_amount, payment_status FROM fines WHERE user_id = ? ORDER BY created_at DESC')
-    .all(user.id).map(row => ({ reservationId: row.reservation_id, amount: row.fine_amount, paymentStatus: row.payment_status }));
-  result.watchers = database.prepare('SELECT book_id, created_at FROM availability_watchers WHERE user_id = ?')
-    .all(user.id).map(row => ({ bookId: row.book_id, studentId: user.id, createdAt: row.created_at }));
-  result.explainerVideos = database.prepare('SELECT id, title, mime_type, created_at FROM explainer_videos WHERE user_id = ? ORDER BY created_at DESC')
-    .all(user.id).map(row => ({ id: row.id, title: row.title, mimeType: row.mime_type, createdAt: row.created_at }));
+  `).all(user.id)).map(row => row.book_id);
+  result.favorites = (await database.prepare('SELECT book_id FROM favorites WHERE user_id = ? ORDER BY created_at DESC')
+    .all(user.id)).map(row => row.book_id);
+  result.fines = (await database.prepare('SELECT reservation_id, fine_amount, payment_status FROM fines WHERE user_id = ? ORDER BY created_at DESC')
+    .all(user.id)).map(row => ({ reservationId: row.reservation_id, amount: row.fine_amount, paymentStatus: row.payment_status }));
+  result.watchers = (await database.prepare('SELECT book_id, created_at FROM availability_watchers WHERE user_id = ?')
+    .all(user.id)).map(row => ({ bookId: row.book_id, studentId: user.id, createdAt: row.created_at }));
+  result.explainerVideos = (await database.prepare('SELECT id, title, mime_type, created_at FROM explainer_videos WHERE user_id = ? ORDER BY created_at DESC')
+    .all(user.id)).map(row => ({ id: row.id, title: row.title, mimeType: row.mime_type, createdAt: row.created_at }));
   return result;
 }
 
-function notifyWatchers(bookId, title) {
-  const watchers = database.prepare('SELECT user_id FROM availability_watchers WHERE book_id = ?').all(bookId);
-  const insert = database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)');
+async function notifyWatchers(bookId, title, db = database) {
+  const watchers = await db.prepare('SELECT user_id FROM availability_watchers WHERE book_id = ?').all(bookId);
   const now = new Date().toISOString();
   for (const watcher of watchers) {
-    insert.run(`N-${crypto.randomUUID()}`, watcher.user_id, `${title} is available now. You can reserve it from the catalog.`, now);
+    await db.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
+      .run(`N-${crypto.randomUUID()}`, watcher.user_id, `${title} is available now. You can reserve it from the catalog.`, now);
   }
-  database.prepare('DELETE FROM availability_watchers WHERE book_id = ?').run(bookId);
+  await db.prepare('DELETE FROM availability_watchers WHERE book_id = ?').run(bookId);
 }
 
-function saveCatalog(body) {
+async function saveCatalog(body) {
   if (!Array.isArray(body.books) || !Array.isArray(body.libraries) || !Array.isArray(body.categories) || !Array.isArray(body.authors)) {
     throw Object.assign(new Error('Catalog data is incomplete.'), { status: 400 });
   }
-  database.exec('BEGIN IMMEDIATE');
-  try {
-    const oldAvailability = new Map(database.prepare('SELECT id, available, title FROM books WHERE deleted = 0')
-      .all().map(row => [row.id, row]));
-    database.prepare('UPDATE books SET deleted = 1').run();
-    body.books.forEach(book => {
+  await database.transaction(async db => {
+    const oldAvailability = new Map((await db.prepare('SELECT id, available, title FROM books WHERE deleted = 0')
+      .all()).map(row => [row.id, row]));
+    await db.prepare('UPDATE books SET deleted = 1').run();
+    for (const book of body.books) {
       const previous = oldAvailability.get(book.id);
-      insertBook(book);
-      if (previous && !previous.available && book.available !== false) notifyWatchers(book.id, book.title);
-    });
-    database.prepare('DELETE FROM catalog_data').run();
-    const statement = database.prepare('INSERT INTO catalog_data (kind, item_key, data_json) VALUES (?, ?, ?)');
-    body.libraries.forEach((value, index) => statement.run('libraries', String(value.id || index), JSON.stringify(value)));
-    body.categories.forEach((value, index) => {
+      await insertBook(book, db);
+      if (previous && !previous.available && book.available !== false) await notifyWatchers(book.id, book.title, db);
+    }
+    await db.prepare('DELETE FROM catalog_data').run();
+    for (const [index, value] of body.libraries.entries()) {
+      await db.prepare('INSERT INTO catalog_data (kind, item_key, data_json) VALUES (?, ?, ?)')
+        .run('libraries', String(value.id || index), JSON.stringify(value));
+    }
+    for (const [index, value] of body.categories.entries()) {
       const color = /^#[0-9a-f]{6}$/i.test(value?.[2] || '')
         ? value[2]
         : categoryPalette[index % categoryPalette.length];
       const category = Array.isArray(value) ? [value[0], value[1], color] : value;
-      statement.run('categories', String(index), JSON.stringify(category));
-    });
-    body.authors.forEach((value, index) => statement.run('authors', String(value.name || index), JSON.stringify(value)));
-    database.exec('COMMIT');
-  } catch (error) {
-    database.exec('ROLLBACK');
-    throw error;
-  }
+      await db.prepare('INSERT INTO catalog_data (kind, item_key, data_json) VALUES (?, ?, ?)')
+        .run('categories', String(index), JSON.stringify(category));
+    }
+    for (const [index, value] of body.authors.entries()) {
+      await db.prepare('INSERT INTO catalog_data (kind, item_key, data_json) VALUES (?, ?, ?)')
+        .run('authors', String(value.name || index), JSON.stringify(value));
+    }
+  });
 }
 
 async function handleApi(request, response, url) {
   const method = request.method;
   const pathname = url.pathname;
-  const user = currentUser(request);
+  const user = await currentUser(request);
 
   if (method === 'POST' && pathname === '/api/bootstrap') {
     const body = await readJson(request);
-    const count = database.prepare('SELECT COUNT(*) AS count FROM books').get().count;
+    const count = (await database.prepare('SELECT COUNT(*) AS count FROM books').get()).count;
     if (count === 0) {
       if (!Array.isArray(body.books) || !Array.isArray(body.libraries) || !Array.isArray(body.categories) || !Array.isArray(body.authors)) {
         throw Object.assign(new Error('Initial catalog data is incomplete.'), { status: 400 });
       }
-      saveCatalog(body);
+      await saveCatalog(body);
     }
     return sendJson(response, 200, { ok: true });
   }
 
-  if (method === 'GET' && pathname === '/api/state') return sendJson(response, 200, loadState(user));
+  if (method === 'GET' && pathname === '/api/state') return sendJson(response, 200, await loadState(user));
 
   if (method === 'POST' && pathname === '/api/explainer-videos') {
     requireUser(user, ['student']);
@@ -374,7 +420,7 @@ async function handleApi(request, response, url) {
     }
     const id = `EV-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
-    database.prepare('INSERT INTO explainer_videos (id, user_id, title, mime_type, video_data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    await database.prepare('INSERT INTO explainer_videos (id, user_id, title, mime_type, video_data, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, user.id, title, 'video/webm', videoData, createdAt);
     return sendJson(response, 201, { id, title, mimeType: 'video/webm', createdAt });
   }
@@ -383,7 +429,7 @@ async function handleApi(request, response, url) {
   if (method === 'GET' && explainerVideoRoute) {
     requireUser(user, ['student']);
     const id = decodeURIComponent(explainerVideoRoute[1]);
-    const video = database.prepare('SELECT mime_type, video_data FROM explainer_videos WHERE id = ? AND user_id = ?').get(id, user.id);
+    const video = await database.prepare('SELECT mime_type, video_data FROM explainer_videos WHERE id = ? AND user_id = ?').get(id, user.id);
     if (!video) throw Object.assign(new Error('Explainer video not found.'), { status: 404 });
     response.writeHead(200, {
       'Content-Type': video.mime_type,
@@ -398,7 +444,7 @@ async function handleApi(request, response, url) {
 
   if (method === 'PUT' && pathname === '/api/catalog') {
     requireUser(user, ['admin']);
-    saveCatalog(await readJson(request));
+    await saveCatalog(await readJson(request));
     return sendJson(response, 200, { ok: true });
   }
 
@@ -406,8 +452,8 @@ async function handleApi(request, response, url) {
   if (studentRoute && method === 'DELETE') {
     requireUser(user, ['admin']);
     const id = decodeURIComponent(studentRoute[1]);
-    database.prepare("UPDATE users SET active = 0 WHERE id = ? AND role = 'student'").run(id);
-    database.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    await database.prepare("UPDATE users SET active = 0 WHERE id = ? AND role = 'student'").run(id);
+    await database.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
     return sendJson(response, 200, { ok: true });
   }
 
@@ -422,22 +468,22 @@ async function handleApi(request, response, url) {
     }
     let id;
     do { id = `SL-${crypto.randomInt(10000, 100000)}`; }
-    while (database.prepare('SELECT id FROM users WHERE id = ?').get(id));
+    while (await database.prepare('SELECT id FROM users WHERE id = ?').get(id));
     const credentials = hashPassword(password);
     try {
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO users (id, name, email, phone, course, interests_json, role, password_salt, password_hash, created_at)
         VALUES (?, ?, ?, ?, ?, ?, 'student', ?, ?, ?)
       `).run(id, name, email, phone, String(body.course || '').slice(0, 80),
         JSON.stringify(Array.isArray(body.interests) ? body.interests.slice(0, 20) : []),
         credentials.salt, credentials.hash, new Date().toISOString());
     } catch (error) {
-      if (error.errcode === 2067 && error.message.includes('users.email')) {
+      if (isDuplicateEmail(error)) {
         throw Object.assign(new Error('An account already exists for that email.'), { status: 409 });
       }
       throw error;
     }
-    createSession(id, response);
+    await createSession(id, response);
     return sendJson(response, 201, { ok: true, studentId: id });
   }
 
@@ -448,12 +494,12 @@ async function handleApi(request, response, url) {
     if (password.length > 200) throw Object.assign(new Error('Email or password is incorrect.'), { status: 401 });
     const adminLogin = body.admin === true;
     const account = adminLogin
-      ? database.prepare("SELECT * FROM users WHERE email = ? COLLATE NOCASE AND role = 'admin' AND active = 1").get(identity)
-      : database.prepare("SELECT * FROM users WHERE (id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE) AND role = 'student' AND active = 1").get(identity, identity);
+      ? await database.prepare("SELECT * FROM users WHERE email = ? COLLATE NOCASE AND role = 'admin' AND active = 1").get(identity)
+      : await database.prepare("SELECT * FROM users WHERE (id = ? COLLATE NOCASE OR email = ? COLLATE NOCASE) AND role = 'student' AND active = 1").get(identity, identity);
     if (!account || !verifyPassword(password, account.password_salt, account.password_hash)) {
       throw Object.assign(new Error('Email or password is incorrect.'), { status: 401 });
     }
-    createSession(account.id, response);
+    await createSession(account.id, response);
     return sendJson(response, 200, { ok: true });
   }
 
@@ -468,10 +514,10 @@ async function handleApi(request, response, url) {
     }
     const interests = Array.isArray(body.interests) ? body.interests.slice(0, 20).map(value => String(value).slice(0, 60)) : [];
     try {
-      database.prepare('UPDATE users SET name = ?, email = ?, phone = ?, course = ?, interests_json = ? WHERE id = ?')
+      await database.prepare('UPDATE users SET name = ?, email = ?, phone = ?, course = ?, interests_json = ? WHERE id = ?')
         .run(name, email, phone, String(body.course || '').trim().slice(0, 80), JSON.stringify(interests), user.id);
     } catch (error) {
-      if (error.errcode === 2067 && error.message.includes('users.email')) {
+      if (isDuplicateEmail(error)) {
         throw Object.assign(new Error('That email address is already associated with another account.'), { status: 409 });
       }
       throw error;
@@ -481,7 +527,7 @@ async function handleApi(request, response, url) {
 
   if (method === 'POST' && pathname === '/api/logout') {
     const token = (request.headers.cookie || '').match(/(?:^|;\s*)smartlib_session=([a-f0-9]+)/)?.[1];
-    if (token) database.prepare('DELETE FROM sessions WHERE token_hash = ?')
+    if (token) await database.prepare('DELETE FROM sessions WHERE token_hash = ?')
       .run(crypto.createHash('sha256').update(token).digest('hex'));
     return sendJson(response, 200, { ok: true }, { 'Set-Cookie': 'smartlib_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0' });
   }
@@ -492,10 +538,10 @@ async function handleApi(request, response, url) {
     const value = String(body.value || '').trim().slice(0, 240);
     const createdAt = new Date().toISOString();
     if (body.type === 'search' && value) {
-      database.prepare('INSERT INTO search_history (user_id, query, searched_at) VALUES (?, ?, ?)')
+      await database.prepare('INSERT INTO search_history (user_id, query, searched_at) VALUES (?, ?, ?)')
         .run(user.id, value, createdAt);
     } else if (body.type === 'book_view' && value) {
-      database.prepare('INSERT INTO recent_views (user_id, book_id, viewed_at) VALUES (?, ?, ?)')
+      await database.prepare('INSERT INTO recent_views (user_id, book_id, viewed_at) VALUES (?, ?, ?)')
         .run(user.id, value, createdAt);
     } else {
       throw Object.assign(new Error('Unsupported activity.'), { status: 400 });
@@ -507,10 +553,10 @@ async function handleApi(request, response, url) {
     requireUser(user, ['student']);
     const body = await readJson(request);
     const bookId = String(body.bookId || '');
-    const book = database.prepare('SELECT title, available, deleted FROM books WHERE id = ?').get(bookId);
+    const book = await database.prepare('SELECT title, available, deleted FROM books WHERE id = ?').get(bookId);
     if (!book || book.deleted) throw Object.assign(new Error('Book not found.'), { status: 404 });
     if (book.available) throw Object.assign(new Error('This book is already available.'), { status: 409 });
-    const result = database.prepare('INSERT OR IGNORE INTO availability_watchers (user_id, book_id, created_at) VALUES (?, ?, ?)')
+    const result = await database.prepare('INSERT OR IGNORE INTO availability_watchers (user_id, book_id, created_at) VALUES (?, ?, ?)')
       .run(user.id, bookId, new Date().toISOString());
     if (!result.changes) throw Object.assign(new Error('You are already on the availability list.'), { status: 409 });
     return sendJson(response, 201, { ok: true });
@@ -520,9 +566,9 @@ async function handleApi(request, response, url) {
     requireUser(user, ['student']);
     const body = await readJson(request);
     const bookId = String(body.bookId || '');
-    const book = database.prepare('SELECT id FROM books WHERE id = ? AND deleted = 0').get(bookId);
+    const book = await database.prepare('SELECT id FROM books WHERE id = ? AND deleted = 0').get(bookId);
     if (!book) throw Object.assign(new Error('Book not found in the local catalog.'), { status: 404 });
-    database.prepare('INSERT OR IGNORE INTO favorites (user_id, book_id, created_at) VALUES (?, ?, ?)')
+    await database.prepare('INSERT OR IGNORE INTO favorites (user_id, book_id, created_at) VALUES (?, ?, ?)')
       .run(user.id, bookId, new Date().toISOString());
     return sendJson(response, 201, { ok: true });
   }
@@ -530,7 +576,7 @@ async function handleApi(request, response, url) {
   const favoriteRoute = pathname.match(/^\/api\/favorites\/([^/]+)$/);
   if (favoriteRoute && method === 'DELETE') {
     requireUser(user, ['student']);
-    database.prepare('DELETE FROM favorites WHERE user_id = ? AND book_id = ?')
+    await database.prepare('DELETE FROM favorites WHERE user_id = ? AND book_id = ?')
       .run(user.id, decodeURIComponent(favoriteRoute[1]));
     return sendJson(response, 200, { ok: true });
   }
@@ -539,12 +585,11 @@ async function handleApi(request, response, url) {
     requireUser(user, ['student']);
     const body = await readJson(request);
     const bookId = String(body.bookId || '');
-    database.exec('BEGIN IMMEDIATE');
-    try {
-      const book = database.prepare('SELECT title, available, deleted FROM books WHERE id = ?').get(bookId);
+    const reservation = await database.transaction(async db => {
+      const book = await db.prepare('SELECT title, available, deleted FROM books WHERE id = ?').get(bookId);
       if (!book || book.deleted) throw Object.assign(new Error('This book is not in the local library catalog.'), { status: 404 });
       if (!book.available) throw Object.assign(new Error('This local library copy is no longer available.'), { status: 409 });
-      const duplicate = database.prepare(`
+      const duplicate = await db.prepare(`
         SELECT id FROM reservations WHERE user_id = ? AND book_id = ? AND status IN ('Reserved', 'Checked out')
       `).get(user.id, bookId);
       if (duplicate) throw Object.assign(new Error('You already have an active reservation for this book.'), { status: 409 });
@@ -552,37 +597,32 @@ async function handleApi(request, response, url) {
       const createdAt = new Date();
       const deadline = new Date(createdAt);
       deadline.setDate(deadline.getDate() + 3);
-      database.prepare(`
+      await db.prepare(`
         INSERT INTO reservations (id, user_id, book_id, created_at, deadline, status)
         VALUES (?, ?, ?, ?, ?, 'Reserved')
       `).run(id, user.id, bookId, createdAt.toISOString(), deadline.toISOString());
-      database.prepare('UPDATE books SET available = 0 WHERE id = ?').run(bookId);
-      database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
+      await db.prepare('UPDATE books SET available = 0 WHERE id = ?').run(bookId);
+      await db.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
         .run(`N-${crypto.randomUUID()}`, user.id, `Reservation confirmed: ${book.title}. Collect it by ${deadline.toLocaleDateString()}.`, createdAt.toISOString());
-      database.exec('COMMIT');
-      return sendJson(response, 201, {
-        reservation: { id, bookId, studentId: user.id, createdAt: createdAt.toISOString(), deadline: deadline.toISOString(), status: 'Reserved' }
-      });
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
+      return { id, bookId, studentId: user.id, createdAt: createdAt.toISOString(), deadline: deadline.toISOString(), status: 'Reserved' };
+    });
+    return sendJson(response, 201, { reservation });
   }
 
   const reservationRoute = pathname.match(/^\/api\/reservations\/([^/]+)(?:\/(collect|return))?$/);
   if (reservationRoute && method === 'DELETE') {
     requireUser(user);
     const id = decodeURIComponent(reservationRoute[1]);
-    const reservation = database.prepare('SELECT * FROM reservations WHERE id = ?').get(id);
+    const reservation = await database.prepare('SELECT * FROM reservations WHERE id = ?').get(id);
     if (!reservation || (user.role !== 'admin' && reservation.user_id !== user.id)) {
       throw Object.assign(new Error('Reservation not found.'), { status: 404 });
     }
     if (reservation.status !== 'Reserved') throw Object.assign(new Error('Only reservations waiting for pickup can be cancelled.'), { status: 409 });
-    database.prepare("UPDATE reservations SET status = 'Cancelled' WHERE id = ?").run(id);
-    database.prepare('UPDATE books SET available = 1 WHERE id = ?').run(reservation.book_id);
-    const book = database.prepare('SELECT title FROM books WHERE id = ?').get(reservation.book_id);
-    notifyWatchers(reservation.book_id, book?.title || 'This book');
-    database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
+    await database.prepare("UPDATE reservations SET status = 'Cancelled' WHERE id = ?").run(id);
+    await database.prepare('UPDATE books SET available = 1 WHERE id = ?').run(reservation.book_id);
+    const book = await database.prepare('SELECT title FROM books WHERE id = ?').get(reservation.book_id);
+    await notifyWatchers(reservation.book_id, book?.title || 'This book');
+    await database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
       .run(`N-${crypto.randomUUID()}`, reservation.user_id, 'Your reservation has been cancelled.', new Date().toISOString());
     return sendJson(response, 200, { ok: true });
   }
@@ -590,13 +630,13 @@ async function handleApi(request, response, url) {
   if (reservationRoute && method === 'PATCH' && reservationRoute[2] === 'collect') {
     requireUser(user, ['admin']);
     const id = decodeURIComponent(reservationRoute[1]);
-    const reservation = database.prepare("SELECT * FROM reservations WHERE id = ? AND status = 'Reserved'").get(id);
+    const reservation = await database.prepare("SELECT * FROM reservations WHERE id = ? AND status = 'Reserved'").get(id);
     if (!reservation) throw Object.assign(new Error('Active reservation not found.'), { status: 404 });
     const returnDate = new Date();
     returnDate.setDate(returnDate.getDate() + 14);
-    database.prepare("UPDATE reservations SET status = 'Checked out', return_date = ? WHERE id = ?")
+    await database.prepare("UPDATE reservations SET status = 'Checked out', return_date = ? WHERE id = ?")
       .run(returnDate.toISOString(), id);
-    database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
+    await database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
       .run(`N-${crypto.randomUUID()}`, reservation.user_id, `Your book is checked out. Please return it by ${returnDate.toLocaleDateString()}.`, new Date().toISOString());
     return sendJson(response, 200, { ok: true });
   }
@@ -604,26 +644,26 @@ async function handleApi(request, response, url) {
   if (reservationRoute && method === 'PATCH' && reservationRoute[2] === 'return') {
     requireUser(user, ['admin']);
     const id = decodeURIComponent(reservationRoute[1]);
-    const reservation = database.prepare("SELECT * FROM reservations WHERE id = ? AND status = 'Checked out'").get(id);
+    const reservation = await database.prepare("SELECT * FROM reservations WHERE id = ? AND status = 'Checked out'").get(id);
     if (!reservation) throw Object.assign(new Error('Checked-out reservation not found.'), { status: 404 });
     const returnedAt = new Date();
     const overdueDays = Math.max(0, Math.ceil((returnedAt.getTime() - Date.parse(reservation.return_date)) / 86400000));
     const fineAmount = overdueDays * 10;
-    database.prepare("UPDATE reservations SET status = 'Completed', returned_at = ?, fine_amount = ? WHERE id = ?")
+    await database.prepare("UPDATE reservations SET status = 'Completed', returned_at = ?, fine_amount = ? WHERE id = ?")
       .run(returnedAt.toISOString(), fineAmount, id);
     if (fineAmount) {
-      database.prepare(`
+      await database.prepare(`
         INSERT INTO fines (id, user_id, reservation_id, fine_amount, created_at)
         VALUES (?, ?, ?, ?, ?)
       `).run(`F-${crypto.randomUUID()}`, reservation.user_id, id, fineAmount, returnedAt.toISOString());
     }
-    database.prepare('UPDATE books SET available = 1 WHERE id = ?').run(reservation.book_id);
-    const book = database.prepare('SELECT title FROM books WHERE id = ?').get(reservation.book_id);
-    notifyWatchers(reservation.book_id, book?.title || 'This book');
+    await database.prepare('UPDATE books SET available = 1 WHERE id = ?').run(reservation.book_id);
+    const book = await database.prepare('SELECT title FROM books WHERE id = ?').get(reservation.book_id);
+    await notifyWatchers(reservation.book_id, book?.title || 'This book');
     const message = fineAmount
       ? `Your book was returned ${overdueDays} day(s) late. Fine due: ₹${fineAmount}.`
       : 'Your book was returned. Thank you!';
-    database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
+    await database.prepare('INSERT INTO notifications (id, user_id, message, created_at) VALUES (?, ?, ?, ?)')
       .run(`N-${crypto.randomUUID()}`, reservation.user_id, message, returnedAt.toISOString());
     return sendJson(response, 200, { ok: true, fineAmount, overdueDays });
   }
@@ -631,16 +671,18 @@ async function handleApi(request, response, url) {
   sendJson(response, 404, { error: 'API route not found.' });
 }
 
-function ensureAdmin() {
+async function ensureAdmin() {
   const email = String(process.env.SMARTLIB_ADMIN_EMAIL || 'admin@smartlib.local').trim().toLowerCase();
   let password = process.env.SMARTLIB_ADMIN_PASSWORD;
-  const existing = database.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
+  const existing = await database.prepare("SELECT id, password_salt, password_hash FROM users WHERE role = 'admin' LIMIT 1").get();
   if (existing) {
     if (password) {
       if (password.length < 8) throw new Error('SMARTLIB_ADMIN_PASSWORD must contain at least 8 characters.');
-      const credentials = hashPassword(password);
-      database.prepare('UPDATE users SET email = ?, password_salt = ?, password_hash = ? WHERE id = ?')
-        .run(email, credentials.salt, credentials.hash, existing.id);
+      if (!verifyPassword(password, existing.password_salt, existing.password_hash)) {
+        const credentials = hashPassword(password);
+        await database.prepare('UPDATE users SET email = ?, password_salt = ?, password_hash = ? WHERE id = ?')
+          .run(email, credentials.salt, credentials.hash, existing.id);
+      }
     }
     return;
   }
@@ -651,18 +693,35 @@ function ensureAdmin() {
     throw new Error('SMARTLIB_ADMIN_PASSWORD must contain at least 8 characters.');
   }
   const credentials = hashPassword(password);
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO users (id, name, email, role, password_salt, password_hash, created_at)
     VALUES ('admin-1', 'Library admin', ?, 'admin', ?, ?, ?)
   `).run(email, credentials.salt, credentials.hash, new Date().toISOString());
   console.log(`Admin login email: ${email}`);
 }
 
-ensureAdmin();
-database.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString());
+let initialization;
+function initializeDatabase() {
+  if (!initialization) {
+    initialization = (async () => {
+      await client.execute('PRAGMA foreign_keys = ON');
+      await client.executeMultiple(schema);
+      await ensureColumn('users', 'active', 'INTEGER NOT NULL DEFAULT 1');
+      await ensureColumn('reservations', 'returned_at', 'TEXT');
+      await ensureColumn('reservations', 'fine_amount', 'REAL NOT NULL DEFAULT 0');
+      await ensureAdmin();
+      await database.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString());
+    })().catch(error => {
+      initialization = undefined;
+      throw error;
+    });
+  }
+  return initialization;
+}
 
-const server = http.createServer(async (request, response) => {
+async function handleRequest(request, response) {
   try {
+    await initializeDatabase();
     const url = new URL(request.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) return await handleApi(request, response, url);
     if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -699,8 +758,18 @@ const server = http.createServer(async (request, response) => {
     if (status >= 500) console.error(error);
     sendJson(response, status, { error: status === 500 ? 'The server could not complete the request.' : error.message });
   }
-});
+}
 
-server.listen(port, '127.0.0.1', () => {
-  console.log(`SmartLib is available at http://localhost:${port}`);
-});
+if (require.main === module) {
+  const server = http.createServer(handleRequest);
+  initializeDatabase().then(() => {
+    server.listen(port, '127.0.0.1', () => {
+      console.log(`SmartLib is available at http://localhost:${port}`);
+    });
+  }).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { handler: handleRequest };

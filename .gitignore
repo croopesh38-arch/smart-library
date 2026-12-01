@@ -1,3 +1,8 @@
 smartlib.sqlite
 smartlib.sqlite-shm
 smartlib.sqlite-wal
+.env
+.env.*
+!.env.example
+.vercel
+node_modules

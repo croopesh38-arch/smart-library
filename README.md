@@ -1,6 +1,6 @@
 # SmartLib
 
-SmartLib is a local library web app with a Node.js server and a SQLite database. It includes a sample physical catalog, Google Books/Open Library search, student accounts, favorites, search history, reservations, checkout/return tracking, overdue fines, and admin-managed category colours.
+SmartLib is a library web app with a Node.js server and SQLite-compatible storage. Locally it uses a SQLite database file; on Vercel it connects to a persistent Turso database. It includes a sample physical catalog, Google Books/Open Library search, student accounts, favorites, search history, reservations, checkout/return tracking, overdue fines, and admin-managed category colours.
 
 ## Run locally
 
@@ -8,7 +8,7 @@ SmartLib is a local library web app with a Node.js server and a SQLite database.
 2. From this folder, run `npm start`.
 3. Open <http://localhost:5500>.
 
-The server creates `smartlib.sqlite` on first run. On the first startup, it prints a generated admin password in the terminal. Save it; the admin email defaults to `admin@smartlib.local`.
+The server creates `smartlib.sqlite` on first run. On the first startup, it prints a generated admin password in the terminal. Save it; the admin email defaults to `admin@smartlib.local`. To use Turso locally, set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` before starting the server.
 
 To set admin credentials yourself before the first run in PowerShell:
 
@@ -19,6 +19,19 @@ npm start
 ```
 
 If the database already exists, setting `SMARTLIB_ADMIN_PASSWORD` updates the saved admin password at startup.
+
+## Deploy to Vercel
+
+1. Create a Turso database and an authentication token.
+2. Import this GitHub repository into Vercel.
+3. Add these environment variables in the Vercel project settings:
+   - `TURSO_DATABASE_URL`
+   - `TURSO_AUTH_TOKEN`
+   - `SMARTLIB_ADMIN_EMAIL`
+   - `SMARTLIB_ADMIN_PASSWORD` (at least 8 characters)
+4. Redeploy after saving the environment variables.
+
+The API is served by a Vercel Function. User accounts and library data are stored in Turso rather than on Vercel's temporary filesystem.
 
 ## Data and access
 
@@ -33,4 +46,4 @@ If the database already exists, setting `SMARTLIB_ADMIN_PASSWORD` updates the sa
 - Local checkout fines are calculated at INR 10 per overdue day.
 - Email-based password recovery and email reminders require an email delivery service and are not enabled in this local setup.
 
-The SQLite database is local to this machine and is excluded from source control. Back up `smartlib.sqlite` to preserve your data.
+The local SQLite database is excluded from source control. Back it up to preserve local data. Vercel deployments use the configured Turso database.
