@@ -7,13 +7,14 @@ const { createClient } = require('@libsql/client');
 
 const root = __dirname;
 const port = Number(process.env.PORT || 5500);
-if (process.env.VERCEL && (!process.env.TURSO_DATABASE_URL || !process.env.TURSO_AUTH_TOKEN || !process.env.SMARTLIB_ADMIN_PASSWORD)) {
-  throw new Error('TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, and SMARTLIB_ADMIN_PASSWORD must be configured on Vercel.');
+const tursoAuthToken = process.env.TURSO_AUTH_TOKEN || process.env.TURSO_DATABASE_TURSO_AUTH_TOKEN;
+if (process.env.VERCEL && (!process.env.TURSO_DATABASE_URL || !tursoAuthToken || !process.env.SMARTLIB_ADMIN_PASSWORD)) {
+  throw new Error('TURSO_DATABASE_URL, the Turso auth token, and SMARTLIB_ADMIN_PASSWORD must be configured on Vercel.');
 }
 const databaseOptions = {
   url: process.env.TURSO_DATABASE_URL || pathToFileURL(path.join(root, 'smartlib.sqlite')).href
 };
-if (process.env.TURSO_AUTH_TOKEN) databaseOptions.authToken = process.env.TURSO_AUTH_TOKEN;
+if (tursoAuthToken) databaseOptions.authToken = tursoAuthToken;
 const client = createClient(databaseOptions);
 const categoryPalette = ['#6759d6', '#d36a85', '#e18a43', '#428c83', '#5577c8', '#a45bb5', '#568b54'];
 const contentTypes = {

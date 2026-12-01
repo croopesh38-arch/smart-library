@@ -22,11 +22,11 @@ If the database already exists, setting `SMARTLIB_ADMIN_PASSWORD` updates the sa
 
 ## Deploy to Vercel
 
-1. Create a Turso database and an authentication token.
+1. Connect the Turso integration to the Vercel project (or create a Turso database and token).
 2. Import this GitHub repository into Vercel.
 3. Add these environment variables in the Vercel project settings:
    - `TURSO_DATABASE_URL`
-   - `TURSO_AUTH_TOKEN`
+   - `TURSO_DATABASE_TURSO_AUTH_TOKEN` (the Turso integration’s default token name; `TURSO_AUTH_TOKEN` also works)
    - `SMARTLIB_ADMIN_EMAIL`
    - `SMARTLIB_ADMIN_PASSWORD` (at least 8 characters)
 4. Redeploy after saving the environment variables.
